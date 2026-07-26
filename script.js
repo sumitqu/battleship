@@ -2,6 +2,74 @@
 const auth = firebase.auth();
 const db = firebase.database();
 
+/* ---------- Sound (synthesized, no audio files needed) ---------- */
+let soundOn = true;
+let audioCtx = null;
+function getAudioCtx() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function playTone(freq, duration, type, gainValue, delay = 0) {
+  if (!soundOn) return;
+  try {
+    const ctx = getAudioCtx();
+    const start = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    gain.gain.setValueAtTime(gainValue, start);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+    osc.stop(start + duration);
+  } catch { /* audio needs a user gesture first — ignore until then */ }
+}
+
+function playNoiseBurst(duration, gainValue, filterFreq) {
+  if (!soundOn) return;
+  try {
+    const ctx = getAudioCtx();
+    const bufferSize = ctx.sampleRate * duration;
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = filterFreq;
+    const gain = ctx.createGain();
+    gain.gain.value = gainValue;
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start();
+  } catch { /* ignore */ }
+}
+
+function sfxClick() { playTone(520, 0.05, 'square', 0.05); }
+function sfxPlaceShip() { playTone(300, 0.08, 'sine', 0.08); }
+function sfxError() { playTone(140, 0.15, 'sawtooth', 0.06); }
+function sfxFire() { playTone(700, 0.12, 'triangle', 0.08); playNoiseBurst(0.15, 0.05, 1200); }
+function sfxMiss() { playNoiseBurst(0.35, 0.08, 500); }
+function sfxHit() { playNoiseBurst(0.3, 0.15, 900); playTone(160, 0.25, 'sawtooth', 0.12); }
+function sfxTakingHit() { playNoiseBurst(0.3, 0.15, 700); playTone(110, 0.3, 'sawtooth', 0.14); }
+function sfxSunk() {
+  playNoiseBurst(0.5, 0.2, 700);
+  playTone(200, 0.4, 'sawtooth', 0.14, 0);
+  playTone(100, 0.5, 'sawtooth', 0.14, 0.15);
+}
+function sfxWin() {
+  [523, 659, 784, 1047].forEach((f, i) => playTone(f, 0.3, 'triangle', 0.1, i * 0.12));
+}
+function sfxLose() {
+  [400, 340, 260, 180].forEach((f, i) => playTone(f, 0.35, 'sawtooth', 0.1, i * 0.15));
+}
+
 /* ---------- Constants ---------- */
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const STALE_ROOM_MS = 60 * 60 * 1000;
@@ -64,6 +132,14 @@ const rematchBtn = document.getElementById('rematchBtn');
 const backToLobbyBtn = document.getElementById('backToLobbyBtn');
 
 const toastEl = document.getElementById('toast');
+const soundToggleBtn = document.getElementById('soundToggleBtn');
+
+soundToggleBtn.addEventListener('click', () => {
+  soundOn = !soundOn;
+  soundToggleBtn.setAttribute('aria-pressed', String(soundOn));
+  soundToggleBtn.textContent = soundOn ? '🔊 Sound' : '🔈 Sound';
+  if (soundOn) sfxClick();
+});
 
 /* ---------- State ---------- */
 let playerName = '';
@@ -130,6 +206,7 @@ function touchActivity(code) {
 
 /* ---------- Name screen ---------- */
 nameContinueBtn.addEventListener('click', () => {
+  sfxClick();
   const val = nameInput.value.trim();
   if (!val) { nameError.textContent = 'Please enter a name.'; return; }
   playerName = val.slice(0, 16);
@@ -146,6 +223,7 @@ function generateRoomCode() {
 }
 
 createRoomBtn.addEventListener('click', async () => {
+  sfxClick();
   lobbyError.textContent = '';
   createRoomBtn.disabled = true;
   try {
@@ -204,6 +282,7 @@ joinCodeInput.addEventListener('input', () => {
 });
 
 joinRoomBtn.addEventListener('click', async () => {
+  sfxClick();
   lobbyError.textContent = '';
   const code = joinCodeInput.value.trim().toUpperCase();
   if (code.length < 4) { lobbyError.textContent = 'Enter the 5-character match code.'; return; }
@@ -261,10 +340,11 @@ function detachRoomListener() {
 
 function returnToLobby() {
   detachRoomListener();
-  winOverlay.classList.remove('visible');
+  winOverlay.classList.remove('visible', 'win-state', 'lose-state');
   roomCode = null; mySymbol = null;
   placedShips = {}; myShips = null; readySent = false;
   selectedShipId = SHIPS[0].id;
+  prevShotsFiredBy = null;
   joinCodeInput.value = '';
   showScreen('lobby');
 }
@@ -322,6 +402,7 @@ function render(pub) {
     renderEnemyBoard(pub, opponentSymbol);
     renderOwnBoard(pub, opponentSymbol);
     renderFleetStatus(pub, opponentSymbol);
+    playSoundsForNewShots(pub, opponentSymbol);
 
     // If someone just fired at me, and I'm the defender, resolve it.
     if (pub.status === 'battle' && pub.pendingShot && pub.pendingShot.by === opponentSymbol) {
@@ -332,10 +413,58 @@ function render(pub) {
       const winnerName = pub.winner === 'X' ? nameX : nameO;
       const iWon = pub.winner === mySymbol;
       winText.textContent = iWon ? 'Victory! Enemy fleet destroyed.' : `${winnerName} wins — your fleet was destroyed.`;
-      winOverlay.classList.add('visible');
+      if (!winOverlay.classList.contains('visible')) {
+        winOverlay.classList.add('visible');
+        winOverlay.classList.toggle('win-state', iWon);
+        winOverlay.classList.toggle('lose-state', !iWon);
+        if (iWon) { sfxWin(); spawnConfetti(); } else { sfxLose(); }
+      }
     } else {
-      winOverlay.classList.remove('visible');
+      winOverlay.classList.remove('visible', 'win-state', 'lose-state');
     }
+  }
+}
+
+/* ---------- Sound feedback for newly-resolved shots ---------- */
+let prevShotsFiredBy = null;
+function playSoundsForNewShots(pub, opponentSymbol) {
+  const shots = pub.shotsFiredBy || { X: {}, O: {} };
+  if (prevShotsFiredBy) {
+    const myPrev = prevShotsFiredBy[mySymbol] || {};
+    const myNow = shots[mySymbol] || {};
+    Object.keys(myNow).forEach(key => {
+      if (!(key in myPrev)) {
+        if (myNow[key].sunk) sfxSunk();
+        else if (myNow[key].result === 'hit') sfxHit();
+        else sfxMiss();
+      }
+    });
+    const theirPrev = prevShotsFiredBy[opponentSymbol] || {};
+    const theirNow = shots[opponentSymbol] || {};
+    Object.keys(theirNow).forEach(key => {
+      if (!(key in theirPrev)) {
+        if (theirNow[key].sunk) sfxSunk();
+        else if (theirNow[key].result === 'hit') sfxTakingHit();
+        // misses against me are silent on my end to avoid double-triggering with sfxMiss above when it's the same event mirrored
+      }
+    });
+  }
+  prevShotsFiredBy = shots;
+}
+
+/* ---------- Win confetti (DOM-based, no library needed) ---------- */
+function spawnConfetti() {
+  const colors = ['#2ee6a6', '#ffb84d', '#ff5c5c', '#eaf2fb'];
+  for (let i = 0; i < 60; i++) {
+    const piece = document.createElement('div');
+    piece.className = 'confetti-piece';
+    piece.style.left = Math.random() * 100 + 'vw';
+    piece.style.background = colors[Math.floor(Math.random() * colors.length)];
+    piece.style.animationDelay = (Math.random() * 0.4) + 's';
+    piece.style.animationDuration = (2 + Math.random() * 1.5) + 's';
+    piece.style.transform = `rotate(${Math.random() * 360}deg)`;
+    document.body.appendChild(piece);
+    setTimeout(() => piece.remove(), 4000);
   }
 }
 
@@ -352,6 +481,7 @@ function renderShipTray() {
     chip.textContent = `${ship.name} (${ship.size})`;
     chip.addEventListener('click', () => {
       if (readySent) return;
+      sfxClick();
       if (placedShips[ship.id]) {
         delete placedShips[ship.id];
       }
@@ -406,8 +536,9 @@ function renderPlacementBoard() {
         cell.addEventListener('click', () => {
           if (!selectedShipId) return;
           const cells = getShipCells(selectedShipId, row, col, orientation);
-          if (!cells) { showToast('That ship would go off the board.'); return; }
-          if (cellsOverlapExisting(cells, selectedShipId)) { showToast('Ships can\'t overlap.'); return; }
+          if (!cells) { sfxError(); showToast('That ship would go off the board.'); return; }
+          if (cellsOverlapExisting(cells, selectedShipId)) { sfxError(); showToast('Ships can\'t overlap.'); return; }
+          sfxPlaceShip();
           placedShips[selectedShipId] = cells;
           const next = SHIPS.find(s => !placedShips[s.id]);
           selectedShipId = next ? next.id : null;
@@ -436,11 +567,13 @@ function clearPreview() {
 }
 
 rotateBtn.addEventListener('click', () => {
+  sfxClick();
   orientation = orientation === 'H' ? 'V' : 'H';
 });
 
 randomizeBtn.addEventListener('click', () => {
   if (readySent) return;
+  sfxClick();
   placedShips = {};
   for (const ship of SHIPS) {
     let placed = false;
@@ -463,6 +596,7 @@ randomizeBtn.addEventListener('click', () => {
 
 clearBtn.addEventListener('click', () => {
   if (readySent) return;
+  sfxClick();
   placedShips = {};
   selectedShipId = SHIPS[0].id;
   renderShipTray();
@@ -478,6 +612,7 @@ function updateReadyButton() {
 readyBtn.addEventListener('click', async () => {
   const allPlaced = SHIPS.every(s => placedShips[s.id]);
   if (!allPlaced || !roomCode) return;
+  sfxClick();
 
   const flattened = [];
   Object.entries(placedShips).forEach(([shipId, cells]) => {
@@ -576,6 +711,7 @@ function countSunkShips(shotsMap) {
 
 function attemptShot(row, col) {
   if (!roomRef) return;
+  sfxFire();
   const key = cellKey(row, col);
 
   roomRef.transaction(pub => {
